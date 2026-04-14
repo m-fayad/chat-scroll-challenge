@@ -68,7 +68,7 @@ For a deep dive into the implementation details, please see the [Technical Brief
 
 Replace the placeholder below with your live deployed app URL.
 
-[Live Demo - Replace with your deployed URL](https://your-deployed-url.com)
+[Live Demo](https://m-fayad.github.io/chat-scroll-challenge/)
 
 ### Screen Recordings
 
