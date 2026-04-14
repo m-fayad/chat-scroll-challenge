@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/rendering.dart';
+
 import 'package:cross_cache/cross_cache.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -45,6 +47,45 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
   StreamSubscription? _currentStreamSubscription;
   String? _currentStreamId;
 
+  /// Tracks whether the user has manually scrolled away from the bottom.
+  /// When true, auto-scroll is paused so the user can read older messages.
+  bool _userHasScrolled = false;
+
+  /// Threshold in pixels from the bottom to consider "at bottom".
+  static const double _atBottomThreshold = 150.0;
+
+  /// Whether the scroll position is near the bottom of the list.
+  bool get _isNearBottom {
+    if (!_scrollController.hasClients) return true;
+    final pos = _scrollController.position;
+    return pos.pixels >= pos.maxScrollExtent - _atBottomThreshold;
+  }
+
+  /// Smoothly scroll to the very bottom of the list.
+  void _scrollToBottom() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    _scrollController.animateTo(
+      pos.maxScrollExtent,
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOut,
+    );
+  }
+
+  /// Called by the stream manager listener whenever streaming state changes.
+  /// Schedules a post-frame auto-scroll if the user hasn't scrolled away.
+  void _onStreamManagerChanged() {
+    if (!_isStreaming) return;
+    if (_userHasScrolled) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (!_userHasScrolled && _isStreaming) {
+        _scrollToBottom();
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -52,6 +93,9 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
       chatController: _chatController,
       chunkAnimationDuration: _kChunkAnimationDuration,
     );
+
+    // Listen for streaming text changes to drive auto-scroll.
+    _streamManager.addListener(_onStreamManagerChanged);
 
     _model = GenerativeModel(
       model: 'gemini-2.5-flash-lite',
@@ -67,6 +111,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
   @override
   void dispose() {
     _currentStreamSubscription?.cancel();
+    _streamManager.removeListener(_onStreamManagerChanged);
     _streamManager.dispose();
     _chatController.dispose();
     _scrollController.dispose();
@@ -117,93 +162,122 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Gemini Chat')),
-      body: ChangeNotifierProvider.value(
-        value: _streamManager,
-        child: Chat(
-          builders: Builders(
-            chatAnimatedListBuilder: (context, itemBuilder) {
-              return ChatAnimatedList(
-                scrollController: _scrollController,
-                itemBuilder: itemBuilder,
-              );
-            },
-            imageMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) =>
-                FlyerChatImageMessage(
-              message: message,
-              index: index,
-              showTime: false,
-              showStatus: false,
-            ),
-            composerBuilder: (context) => _Composer(
-              isStreaming: _isStreaming,
-              onStop: _stopCurrentStream,
-            ),
-            textMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) =>
-                FlyerChatTextMessage(
-              message: message,
-              index: index,
-              showTime: false,
-              showStatus: false,
-              receivedBackgroundColor: Colors.transparent,
-              padding: message.authorId == _agent.id
-                  ? EdgeInsets.zero
-                  : const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            ),
-            textStreamMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) {
-              final streamState = context
-                  .watch<GeminiStreamManager>()
-                  .getState(message.streamId);
-              return FlyerChatTextStreamMessage(
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          // Only react to the user's direct scroll gestures.
+          if (notification is UserScrollNotification) {
+            if (notification.direction == ScrollDirection.forward) {
+              // Scrolling up → pause auto-scroll.
+              _userHasScrolled = true;
+            } else if (notification.direction == ScrollDirection.idle) {
+              // Scroll ended – if we're near the bottom, resume auto-scroll.
+              if (_isNearBottom) {
+                _userHasScrolled = false;
+              }
+            }
+          }
+          // Also check on every scroll update (covers fling / momentum).
+          if (notification is ScrollUpdateNotification) {
+            if (_isNearBottom && _userHasScrolled) {
+              _userHasScrolled = false;
+            }
+          }
+          return false; // Don't swallow the notification.
+        },
+        child: ChangeNotifierProvider.value(
+          value: _streamManager,
+          child: Chat(
+            builders: Builders(
+              chatAnimatedListBuilder: (context, itemBuilder) {
+                return ChatAnimatedList(
+                  scrollController: _scrollController,
+                  itemBuilder: itemBuilder,
+                );
+              },
+              imageMessageBuilder: (
+                context,
+                message,
+                index, {
+                required bool isSentByMe,
+                MessageGroupStatus? groupStatus,
+              }) =>
+                  FlyerChatImageMessage(
                 message: message,
                 index: index,
-                streamState: streamState,
-                chunkAnimationDuration: _kChunkAnimationDuration,
+                showTime: false,
+                showStatus: false,
+              ),
+              composerBuilder: (context) => _Composer(
+                isStreaming: _isStreaming,
+                onStop: _stopCurrentStream,
+              ),
+              textMessageBuilder: (
+                context,
+                message,
+                index, {
+                required bool isSentByMe,
+                MessageGroupStatus? groupStatus,
+              }) =>
+                  FlyerChatTextMessage(
+                message: message,
+                index: index,
                 showTime: false,
                 showStatus: false,
                 receivedBackgroundColor: Colors.transparent,
                 padding: message.authorId == _agent.id
                     ? EdgeInsets.zero
-                    : const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              );
-            },
+                    : const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 10),
+              ),
+              textStreamMessageBuilder: (
+                context,
+                message,
+                index, {
+                required bool isSentByMe,
+                MessageGroupStatus? groupStatus,
+              }) {
+                final streamState = context
+                    .watch<GeminiStreamManager>()
+                    .getState(message.streamId);
+                return FlyerChatTextStreamMessage(
+                  message: message,
+                  index: index,
+                  streamState: streamState,
+                  chunkAnimationDuration: _kChunkAnimationDuration,
+                  showTime: false,
+                  showStatus: false,
+                  receivedBackgroundColor: Colors.transparent,
+                  padding: message.authorId == _agent.id
+                      ? EdgeInsets.zero
+                      : const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 10),
+                );
+              },
+            ),
+            chatController: _chatController,
+            crossCache: _crossCache,
+            currentUserId: _currentUser.id,
+            onAttachmentTap: _handleAttachmentTap,
+            onMessageSend: _handleMessageSend,
+            resolveUser: (id) => Future.value(
+              switch (id) {
+                'me' => _currentUser,
+                'agent' => _agent,
+                _ => null,
+              },
+            ),
+            theme: ChatTheme.fromThemeData(theme),
           ),
-          chatController: _chatController,
-          crossCache: _crossCache,
-          currentUserId: _currentUser.id,
-          onAttachmentTap: _handleAttachmentTap,
-          onMessageSend: _handleMessageSend,
-          resolveUser: (id) => Future.value(
-            switch (id) {
-              'me' => _currentUser,
-              'agent' => _agent,
-              _ => null,
-            },
-          ),
-          theme: ChatTheme.fromThemeData(theme),
         ),
       ),
     );
   }
 
   void _handleMessageSend(String text) async {
+    // When the user sends a message, always scroll to the bottom
+    // and re-engage auto-scroll (even if they were scrolled up).
+    _userHasScrolled = false;
+
     await _chatController.insertMessage(
       TextMessage(
         id: _uuid.v4(),
@@ -213,6 +287,11 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
         metadata: isOnlyEmoji(text) ? {'isOnlyEmoji': true} : null,
       ),
     );
+
+    // Scroll to bottom after inserting the user message.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollToBottom();
+    });
 
     _sendContent(Content.text(text));
   }
